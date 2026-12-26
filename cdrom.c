@@ -770,11 +770,43 @@ static int msfiEq(const u8 *a, const u8 *b)
 	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
 }
 
+/* Alone in the Dark 4 (US disc 1) polls status during filtered XA.
+ * If a sector arrives while Nop is pending, the end-of-speech callback
+ * can wait for Mute while the driver is still busy with the poll.
+ * Lightrec dispatches via event_cycles. Leave intCycle untouched so
+ * CDRPLAYREAD_INT keeps the following sector on its original clock. */
+static int deferXaReadForStatusPoll(void)
+{
+	const u32 ackGrace = 16384; /* Empirical window for the game to handle ACK. */
+	const u32 xaMode = MODE_STRSND | MODE_SF;
+	u32 nominal, due;
+
+	if (cdr.CmdInProgress != CdlNop || !cdr.AdpcmActive ||
+	    (cdr.Mode & xaMode) != xaMode || cdr.IrqStat || cdr.Irq1Pending ||
+	    !(psxRegs.interrupt & (1u << PSXINT_CDR)) ||
+	    psxCpu != &psxLightrec || memcmp(CdromId, "SLUS01201", 9))
+		return 0;
+
+	nominal = psxRegs.intCycle[PSXINT_CDREAD].sCycle +
+	          psxRegs.intCycle[PSXINT_CDREAD].cycle;
+	due = event_cycles[PSXINT_CDR] + ackGrace;
+	/* Only defer the original event once, within a small part of a sector. */
+	if (event_cycles[PSXINT_CDREAD] != nominal ||
+	    (s32)(due - psxRegs.cycle) <= 0 || due - nominal >= 32768)
+		return 0;
+
+	psxRegs.interrupt |= 1u << PSXINT_CDREAD;
+	set_event_raw_abs(PSXINT_CDREAD, due);
+	return 1;
+}
+
 void cdrPlayReadInterrupt(void)
 {
 	cdr.LastReadSeekCycles = psxRegs.cycle;
 
 	if (cdr.Reading) {
+		if (deferXaReadForStatusPoll())
+			return;
 		cdrReadInterrupt();
 		return;
 	}
