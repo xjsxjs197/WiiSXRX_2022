@@ -34,6 +34,7 @@ extern int dbgprintf( const char *fmt, ...);
 //static u8 *kb_input = (u8*)0x93026C60;
 
 #define GetDeviceChange 1
+#define USBV5_IOCTL_SHUTDOWN 2
 #define GetDeviceParameters 3
 #define AttachFinish 6
 #define ResumeDevice 16
@@ -96,7 +97,11 @@ static volatile int hidRun = 0;
 static lwp_t HID_Thread = LWP_THREAD_NULL;
 static u64 HID_Timer = 0;
 static vu32 hidread = 0, keyboardread = 0, hidchange = 0, hidattach = 0, hidattached = 0, hidwaittimer = 0;
-static u32 *HIDRun();
+static void *HIDRun(void *param);
+// One submitter (init, then the HID worker), one IOS callback dispatcher.
+// Count separately so a callback can run even before submission returns.
+static u32 hidSubmitted;
+static volatile u32 hidCompleted;
 static void HIDUpdateRegisters(u32 LoaderRequest);
 static void HIDGCInit( void );
 static void HIDPS3Init( void );
@@ -157,6 +162,7 @@ static s32 ipcCallBack(s32 result, void *usrdata)
 {
     if (!hidRun)
     {
+        hidCompleted++;
         return 0;
     }
 
@@ -191,7 +197,17 @@ static s32 ipcCallBack(s32 result, void *usrdata)
         }
     }
 
+    hidCompleted++;
     return 0;
+}
+
+static void HIDWatchDevices(void)
+{
+    if (!hidRun) return;
+    comMsg->msgData = HID_CHANGE_MSG;
+    if (IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices,
+                       ATTACHED_DEVICES_SIZE, ipcCallBack, comMsg) >= 0)
+        hidSubmitted++;
 }
 
 void HIDInit( u32 ios )
@@ -218,6 +234,7 @@ void HIDInit( u32 ios )
 //        writeLogFile(txtbuffer);
         #endif // DISP_DEBUG
         IOS_Close(HIDHandle);
+        HIDHandle = -1;
         iosFree(hId, hid_ver);
         return;
     }
@@ -230,6 +247,7 @@ void HIDInit( u32 ios )
 //        writeLogFile(txtbuffer);
         #endif // DISP_DEBUG
         IOS_Close(HIDHandle);
+        HIDHandle = -1;
         iosFree(hId, hid_ver);
         return;
     }
@@ -262,20 +280,16 @@ void HIDInit( u32 ios )
     hidwaittimer = 0;
     AttachedDevices = (struct usb_device_entry*)iosAlloc(hId, ATTACHED_DEVICES_SIZE);
     memset(AttachedDevices, 0, ATTACHED_DEVICES_SIZE);
-    comMsg->msgData = HID_CHANGE_MSG;
-    checkRet = IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, ATTACHED_DEVICES_SIZE, ipcCallBack, comMsg);
-    //hidchange = 1;
-    #ifdef DISP_DEBUG
-//    sprintf(txtbuffer, "GetDeviceChange %08x\r\n", checkRet);
-//    writeLogFile(txtbuffer);
-    #endif // DISP_DEBUG
-
-    hidRun = 1;
-    HID_Timer = gettime();
-    LWP_CreateThread(&HID_Thread, HIDRun, NULL, NULL, 0, 70);
-
-    // clear all hid buffer
     memset((void*)HID_BUF_LO, 0, HID_BUF_SIZE);
+    hidRun = 1;
+    HIDWatchDevices();
+    HID_Timer = gettime();
+    if (LWP_CreateThread(&HID_Thread, HIDRun, NULL, NULL, 0, 70) < 0)
+    {
+        HID_Thread = LWP_THREAD_NULL;
+        HIDClose(1);
+        return;
+    }
 
     usleep(100);
     #ifdef DISP_DEBUG
@@ -298,7 +312,7 @@ static s32 HIDOpen( u32 LoaderRequest )
     u32 i;
     s32 chkRet;
     u32 DeviceVID = 0, DevicePID = 0;
-    for (i = 0; i < 32; ++i)
+    for (i = 0; hidRun && i < 32; ++i)
     {
         if(AttachedDevices[i].vid != 0)
         {
@@ -345,6 +359,7 @@ static s32 HIDOpen( u32 LoaderRequest )
 //            writeLogFile(txtbuffer);
             #endif // DISP_DEBUG
 
+            if (!hidRun || chkRet < 0) continue;
             u32 Offset = 36;
 
             u32 DeviceDescLength    = *(vu8*)(HIDHeap+Offset);
@@ -474,6 +489,8 @@ static s32 HIDOpen( u32 LoaderRequest )
                             usleep(100);
                         }
                         loadingControllerIni = 0;
+                        // Until the loader replies HID_CFG_SIZE still holds the PID.
+                        if (!hidRun) break;
                         u32 cfgsize = *((u32*)(HID_CFG_SIZE));
                         if (cfgsize == 0)
                         {
@@ -728,6 +745,7 @@ static s32 HIDOpen( u32 LoaderRequest )
 
     iosFree(hId, io_buffer);
     iosFree(hId, HIDHeap);
+    if (!hidRun) return 0;
 
     #ifdef DISP_DEBUG
     //sprintf(txtbuffer, "HIDOpen ConnInfo %d %d \r\n", HIDControllerConnected, HIDKeyboardConnected);
@@ -775,48 +793,49 @@ static s32 HIDOpen( u32 LoaderRequest )
 
 void HIDClose(int closeType)
 {
-    if (closeType == 0)
+    // Phase zero may run in the power callback. Never block there.
+    hidRun = 0;
+    hidControllerConnected = 0;
+    if (closeType == 0 || HIDHandle < 0) return;
+
+    // Match libogc2 USB_Deinitialize: stop IOS device notifications and
+    // transfers before closing /dev/usb/hid. Joining only stops the PPC side.
+    IOS_Ioctl(HIDHandle, USBV5_IOCTL_SHUTDOWN, NULL, 0, NULL, 0);
+    if (HID_Thread != LWP_THREAD_NULL)
     {
-        hidRun = 0;
-        hidchange = 0;
-        hidattach = 0;
-        hidattached = 0;
+        LWP_JoinThread(HID_Thread, NULL);
+        HID_Thread = LWP_THREAD_NULL;
     }
-    else
-    {
-        usleep(300);
 
-        if (HID_Thread != LWP_THREAD_NULL)
-        {
-            LWP_JoinThread(HID_Thread, NULL);
-            HID_Thread = LWP_THREAD_NULL;
-        }
+    IOS_Close(HIDHandle);
+    HIDHandle = -1;
+    hidchange = hidattach = hidattached = hidread = 0;
+    hidControllerConnected = 0;
 
-        if (HIDHandle)
-        {
-            IOS_Close(HIDHandle);
-            HIDHandle = -1;
-        }
+    // A late ioctlv reply still uses its vectors. On exit, leave the
+    // private heap intact if IOS does not return all requests in time.
+    for (unsigned i = 0; hidCompleted != hidSubmitted && i < 100; ++i)
+        usleep(1000);
+    if (hidCompleted != hidSubmitted) return;
 
-        if (ps3buf != NULL) iosFree(hId, ps3buf);
-        if (gcbuf != NULL) iosFree(hId, gcbuf);
-        if (kbbuf != NULL) iosFree(hId, kbbuf);
+    if (ps3buf != NULL) iosFree(hId, ps3buf);
+    if (gcbuf != NULL) iosFree(hId, gcbuf);
+    if (kbbuf != NULL) iosFree(hId, kbbuf);
 
-        if (read_ctrl_req != NULL) iosFree(hId, read_ctrl_req);
-        if (write_ctrl_req != NULL) iosFree(hId, write_ctrl_req);
-        if (read_irq_req != NULL) iosFree(hId, read_irq_req);
-        if (write_irq_req != NULL) iosFree(hId, write_irq_req);
-        if (read_kb_ctrl_req != NULL) iosFree(hId, read_kb_ctrl_req);
-        if (write_kb_ctrl_req != NULL) iosFree(hId, write_kb_ctrl_req);
-        if (read_kb_irq_req != NULL) iosFree(hId, read_kb_irq_req);
-        if (write_kb_irq_req != NULL) iosFree(hId, write_kb_irq_req);
-        if (comMsg != NULL) iosFree(hId, comMsg);
+    if (read_ctrl_req != NULL) iosFree(hId, read_ctrl_req);
+    if (write_ctrl_req != NULL) iosFree(hId, write_ctrl_req);
+    if (read_irq_req != NULL) iosFree(hId, read_irq_req);
+    if (write_irq_req != NULL) iosFree(hId, write_irq_req);
+    if (read_kb_ctrl_req != NULL) iosFree(hId, read_kb_ctrl_req);
+    if (write_kb_ctrl_req != NULL) iosFree(hId, write_kb_ctrl_req);
+    if (read_kb_irq_req != NULL) iosFree(hId, read_kb_irq_req);
+    if (write_kb_irq_req != NULL) iosFree(hId, write_kb_irq_req);
+    if (comMsg != NULL) iosFree(hId, comMsg);
 
-        if (AttachedDevices != NULL) iosFree(hId, AttachedDevices);
-        if (Packet != NULL) iosFree(hId, Packet);
-        if (RawRumbleDataOn != NULL) iosFree(hId, RawRumbleDataOn);
-        if (RawRumbleDataOff != NULL) iosFree(hId, RawRumbleDataOff);
-    }
+    if (AttachedDevices != NULL) iosFree(hId, AttachedDevices);
+    if (Packet != NULL) iosFree(hId, Packet);
+    if (RawRumbleDataOn != NULL) iosFree(hId, RawRumbleDataOn);
+    if (RawRumbleDataOff != NULL) iosFree(hId, RawRumbleDataOff);
 }
 
 int IsHidRuning(void)
@@ -824,7 +843,7 @@ int IsHidRuning(void)
     return hidRun;
 }
 
-static u32 *HIDRun(void *param)
+static void *HIDRun(void *param)
 {
     while (hidRun)
     {
@@ -841,6 +860,7 @@ static u32 *HIDRun(void *param)
 
 static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType, u32 Request, u32 Value, s32 msgData)
 {
+    if (!hidRun) return -1;
     u8 request_dir = !!(RequestType & USB_CTRLTYPE_DIR_DEVICE2HOST);
     struct _usb_msg *msg;
 
@@ -872,6 +892,7 @@ static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType,
     {
         msg->msgData = msgData;
         ret = IOS_IoctlvAsync(HIDHandle, ControlMessage, 2-request_dir, request_dir, msg->vec, ipcCallBack, msg);
+        if (ret >= 0) hidSubmitted++;
     }
     else
     {
@@ -883,6 +904,7 @@ static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType,
 
 static s32 HIDInterruptMessage(u32 isKBreq, u8 *Data, u32 Length, u32 Endpoint, s32 msgData)
 {
+    if (!hidRun) return -1;
     u8 endpoint_dir = !!(Endpoint & USB_ENDPOINT_IN);
     struct _usb_msg *msg;
 
@@ -908,6 +930,7 @@ static s32 HIDInterruptMessage(u32 isKBreq, u8 *Data, u32 Length, u32 Endpoint, 
     {
         msg->msgData = msgData;
         ret = IOS_IoctlvAsync(HIDHandle, InterruptMessage, 2-endpoint_dir, endpoint_dir, msg->vec, ipcCallBack, msg);
+        if (ret >= 0) hidSubmitted++;
     }
     else
     {
@@ -947,7 +970,7 @@ static void HIDPS3Init()
 
 static void HIDPS4Init()
 {
-    static u8 ps4Buf[] ATTRIBUTE_ALIGN(32) = {
+    static u8 ps4Buf[32] ATTRIBUTE_ALIGN(32) = {
         0x05, // Report ID
         0x03, 0x00, 0x00,
         0, // Fast motor
@@ -956,13 +979,8 @@ static void HIDPS4Init()
         0x00, // LED on duration
         0x00  // LED off duration
     };
-    u8 *buf = (u8*)iosAlloc(hId, 32);
-    memset( buf, 0, 0x20 );
-    memcpy(buf, ps4Buf, sizeof(ps4Buf));
-
-    HIDInterruptMessage(0, buf, sizeof(ps4Buf), bEndpointAddressController, HID_SET_LEDS);
-
-    iosFree(hId, buf);
+    // Keep the 11-byte LED report alive until IOS finishes the OUT transfer.
+    HIDInterruptMessage(0, ps4Buf, 11, USB_ENDPOINT_OUT, HID_SET_LEDS);
 }
 
 static void HIDPS3SetLED( u8 led )
@@ -1270,7 +1288,9 @@ static void HIDUpdateRegisters(u32 LoaderRequest)
                 hidwaittimer = 0;
                 //If you dont do that it wont update anymore
                 comMsg->msgData = HID_ATTACH_MSG;
-                IOS_IoctlAsync(HIDHandle, AttachFinish, NULL, 0, NULL, 0, ipcCallBack, comMsg);
+                if (hidRun && IOS_IoctlAsync(HIDHandle, AttachFinish, NULL, 0,
+                                             NULL, 0, ipcCallBack, comMsg) >= 0)
+                    hidSubmitted++;
                 //hidattach = 1;
             }
         }
@@ -1279,14 +1299,9 @@ static void HIDUpdateRegisters(u32 LoaderRequest)
             hidattach = 0;
             hidattached = 1;
             HIDOpen(LoaderRequest);
-            comMsg->msgData = HID_CHANGE_MSG;
-            u32 checkRet = IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, ATTACHED_DEVICES_SIZE, ipcCallBack, comMsg);
-            #ifdef DISP_DEBUG
-//            sprintf(txtbuffer, "GetDeviceChange %08x\r\n", checkRet);
-//            writeLogFile(txtbuffer);
-            #endif // DISP_DEBUG
-            //hidchange = 1;
+            HIDWatchDevices();
         }
+        if (!hidRun) return;
         if (hidattached)
         {
             if(RumbleEnabled)
